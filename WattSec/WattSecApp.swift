@@ -8,6 +8,7 @@
 import Cocoa
 import Combine
 import Foundation
+import IOKit.ps
 import ServiceManagement
 import SwiftUI
 
@@ -300,8 +301,36 @@ class AppDelegate: NSObject, NSApplicationDelegate {
         let wattageText = String(format: formatString, wattage)
         button.title = wattageText
         
+        if let textColor = wattageColor(for: wattage, maxSupply: PowerMonitor.shared.adapterMaxWattage) {
+            let attributedTitle = NSMutableAttributedString(attributedString: button.attributedTitle)
+            attributedTitle.addAttribute(.foregroundColor, value: textColor, range: NSRange(location: 0, length: attributedTitle.length))
+            button.attributedTitle = attributedTitle
+        }
+        
         if widthMode == .fixed {
             updateFixedWidth(for: wattageText, wattage: wattage)
+        }
+    }
+    
+    /// Interpolates text color from green (0%) through yellow (50%) to red (100%+) based on current usage vs. adapter max supply.
+    private func wattageColor(for wattage: Double, maxSupply: Double?) -> NSColor? {
+        guard let maxSupply, maxSupply > 0 else {
+            return nil
+        }
+        
+        let ratio = min(max(wattage / maxSupply, 0.0), 1.0)
+        return NSColor(name: nil) { appearance in
+            var resolvedColor = NSColor.systemGreen
+            appearance.performAsCurrentDrawingAppearance {
+                if ratio < 0.5 {
+                    let fraction = CGFloat(ratio * 2.0)
+                    resolvedColor = NSColor.systemGreen.blended(withFraction: fraction, of: .systemYellow) ?? .systemGreen
+                } else {
+                    let fraction = CGFloat((ratio - 0.5) * 2.0)
+                    resolvedColor = NSColor.systemYellow.blended(withFraction: fraction, of: .systemRed) ?? .systemRed
+                }
+            }
+            return resolvedColor
         }
     }
     
@@ -428,12 +457,15 @@ class AppDelegate: NSObject, NSApplicationDelegate {
     }
     
     private func bindToPowerMonitor() {
-        wattageSubscription = PowerMonitor.shared.$wattage
-            .debounce(for: .seconds(0.1), scheduler: DispatchQueue.main)
-            .receive(on: DispatchQueue.main)
-            .sink { [weak self] _ in
-                self?.updateWattageDisplay()
-            }
+        wattageSubscription = Publishers.CombineLatest(
+            PowerMonitor.shared.$wattage,
+            PowerMonitor.shared.$adapterMaxWattage
+        )
+        .debounce(for: .seconds(0.1), scheduler: DispatchQueue.main)
+        .receive(on: DispatchQueue.main)
+        .sink { [weak self] _ in
+            self?.updateWattageDisplay()
+        }
     }
     
     // MARK: Menu Actions
@@ -510,6 +542,7 @@ class PowerMonitor: ObservableObject {
     static let shared = PowerMonitor()
     
     @Published var wattage: Double = 0.0
+    @Published var adapterMaxWattage: Double?
     
     private var timer: AnyCancellable?
     private var timerInterval: TimeInterval
@@ -529,10 +562,31 @@ class PowerMonitor: ObservableObject {
     func fetchWattage() {
         DispatchQueue.global(qos: .background).async { [weak self] in
             let wattageValue = SMC.shared.getValue("PSTR") ?? 0.0
+            let maxAdapterWatts = self?.fetchAdapterMaxWattage()
             DispatchQueue.main.async {
+                self?.adapterMaxWattage = maxAdapterWatts
                 self?.wattage = wattageValue
             }
         }
+    }
+    
+    private func fetchAdapterMaxWattage() -> Double? {
+        guard let details = IOPSCopyExternalPowerAdapterDetails()?.takeRetainedValue() as? [String: Any] else {
+            return nil
+        }
+        
+        if let watts = details[kIOPSPowerAdapterWattsKey] as? Double, watts > 0 {
+            return watts
+        }
+        
+        if let currentMilliamps = details[kIOPSPowerAdapterCurrentKey] as? Double,
+           let voltageMillivolts = details["AdapterVoltage"] as? Double,
+           currentMilliamps > 0,
+           voltageMillivolts > 0 {
+            return (currentMilliamps * voltageMillivolts) / 1_000_000.0
+        }
+        
+        return nil
     }
     
     private func setupTimer() {
